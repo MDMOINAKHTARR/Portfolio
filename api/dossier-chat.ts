@@ -82,6 +82,132 @@ export async function generateDossierChatReply(options: {
     };
   }
 
+  const inworldApiKey = process.env.INWORLD_API_KEY || '';
+  if (inworldApiKey) {
+    const inworldModels = Array.from(
+      new Set([process.env.INWORLD_MODEL || 'inworld/models/gemma-4-26b-a4b-it', 'auto'])
+    );
+    const inworldMessages = [
+      { role: 'system', content: systemPrompt },
+      ...contents.map((c) => ({
+        role: c.role === 'model' ? 'assistant' : 'user',
+        content: c.parts.map((p) => p.text).join(''),
+      })),
+    ];
+
+    for (const model of inworldModels) {
+      try {
+        if (options.onToken) {
+          const res = await fetch('https://api.inworld.ai/v1/chat/completions', {
+            method: 'POST',
+            headers: {
+              Authorization: `Basic ${inworldApiKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              model,
+              messages: inworldMessages,
+              temperature,
+              max_tokens: 170,
+              stream: true,
+            }),
+            signal: AbortSignal.timeout(6500),
+          });
+
+          if (!res.ok || !res.body) continue;
+
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = '';
+          let fullRaw = '';
+          let resolvedModel = model;
+          let streamErrored = false;
+
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+
+            const lines = buffer.split('\n');
+            buffer = lines.pop() ?? '';
+
+            for (const rawLine of lines) {
+              const line = rawLine.trim();
+              if (!line.startsWith('data:')) continue;
+              const payload = line.slice(5).trim();
+              if (!payload || payload === '[DONE]') continue;
+              try {
+                const parsed: any = JSON.parse(payload);
+                if (parsed?.error) {
+                  streamErrored = true;
+                  break;
+                }
+                if (typeof parsed?.model === 'string' && parsed.model) {
+                  resolvedModel = parsed.model;
+                }
+                const delta = parsed?.choices?.[0]?.delta?.content;
+                if (typeof delta === 'string' && delta.length > 0) {
+                  fullRaw += delta;
+                  options.onToken(delta);
+                }
+              } catch {
+                // ignore partial SSE JSON frame
+              }
+            }
+            if (streamErrored) break;
+          }
+
+          const finalText = !streamErrored ? sanitizeModelOutput(fullRaw) : '';
+          if (finalText) {
+            return {
+              ...baseRag,
+              answer: finalText,
+              bullets: [],
+              followUps,
+              modelUsed: resolvedModel,
+              conversationMode: mode,
+              latencyMs: Math.max(1, Date.now() - t0),
+            };
+          }
+        } else {
+          const res = await fetch('https://api.inworld.ai/v1/chat/completions', {
+            method: 'POST',
+            headers: {
+              Authorization: `Basic ${inworldApiKey}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({
+              model,
+              messages: inworldMessages,
+              temperature,
+              max_tokens: 170,
+              stream: false,
+            }),
+            signal: AbortSignal.timeout(6500),
+          });
+
+          if (!res.ok) continue;
+          const data: any = await res.json();
+          const rawText = String(data?.choices?.[0]?.message?.content || '').trim();
+          const generatedText = rawText ? sanitizeModelOutput(rawText) : '';
+          if (generatedText) {
+            return {
+              ...baseRag,
+              answer: generatedText,
+              bullets: [],
+              followUps,
+              modelUsed: data?.model || model,
+              conversationMode: mode,
+              latencyMs: Math.max(1, Date.now() - t0),
+            };
+          }
+        }
+      } catch {
+        // try next Inworld model or fall back to Gemini
+      }
+    }
+  }
+
   const serverApiKey =
     process.env.GEMINI_API_KEY ||
     process.env.GOOGLE_GENERATIVE_AI_API_KEY ||
